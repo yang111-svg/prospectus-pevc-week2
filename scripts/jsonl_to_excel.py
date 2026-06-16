@@ -274,6 +274,82 @@ def write_sheet(ws, columns_def: list, rows_data: list) -> None:
     ws.freeze_panes = "A2"
 
 
+
+def calculate_cross_check(subscription_flows: list, equity_snapshots: list) -> list:
+    """
+    根据subscription_flow和equity_snapshot计算cross-check数据。
+    
+    返回:
+        list: cross_check记录列表
+    """
+    if not equity_snapshots or len(equity_snapshots) < 2:
+        return []
+    
+    # 去重：按snapshot_label去重，保留第一个
+    seen_labels = set()
+    unique_snapshots = []
+    for s in equity_snapshots:
+        label = s.get("snapshot_label", "")
+        # 统一分隔符
+        normalized_label = label.replace("｜", "|").strip()
+        if normalized_label and normalized_label not in seen_labels:
+            seen_labels.add(normalized_label)
+            s_copy = s.copy()
+            s_copy["snapshot_label"] = normalized_label
+            unique_snapshots.append(s_copy)
+    
+    # 按snapshot_label排序
+    snapshots = sorted(unique_snapshots, key=lambda x: x.get("snapshot_label", ""))
+    
+    if len(snapshots) < 2:
+        return []
+    
+    cross_checks = []
+    
+    for i in range(len(snapshots) - 1):
+        prev_snapshot = snapshots[i]
+        next_snapshot = snapshots[i + 1]
+        
+        prev_label = prev_snapshot.get("snapshot_label", "")
+        next_label = next_snapshot.get("snapshot_label", "")
+        prev_total = prev_snapshot.get("total_shares", 0) or 0
+        next_total = next_snapshot.get("total_shares", 0) or 0
+        
+        # 计算两个snapshot之间的subscription_flow合计（只计算增资）
+        total_subscription = sum(
+            flow.get("subscription_qty_wan", 0) or 0 
+            for flow in subscription_flows
+            if flow.get("event_type", "") != "股权转让"
+        )
+        
+        # 计算理论值
+        expected_total = prev_total + total_subscription
+        
+        # 计算差额
+        difference = (next_total - expected_total) if next_total and expected_total else 0
+        
+        # 判断状态
+        if abs(difference) < 0.01:
+            status = "PASS"
+        elif total_subscription == 0 and abs(prev_total - next_total) < 0.01:
+            status = "WARN（股权转让）"
+        else:
+            status = "FAIL（需核查）"
+        
+        cross_checks.append({
+            "check_type": "总量核对",
+            "before_snapshot": f"{prev_label} ({prev_total})",
+            "after_snapshot": f"{next_label} ({next_total})",
+            "field_name": "total_shares",
+            "expected_value": expected_total,
+            "actual_value": next_total,
+            "difference": difference,
+            "status": status,
+        })
+    
+    return cross_checks
+
+
 def generate_excel(company_key: str, records: list, output_dir: Path) -> Path:
     """
     为单家公司生成 Excel 文件。
@@ -301,8 +377,13 @@ def generate_excel(company_key: str, records: list, output_dir: Path) -> Path:
     write_sheet(ws2, EQUITY_SNAPSHOT_COLUMNS, classified["equity_snapshot"])
 
     # ---- Sheet3: Cross-check ----
+    # 自动计算cross-check数据
+    cross_check_data = calculate_cross_check(
+        classified["subscription_flow"], 
+        classified["equity_snapshot"]
+    )
     ws3 = wb.create_sheet(title="Cross-check")
-    write_sheet(ws3, CROSS_CHECK_COLUMNS, classified["cross_check"])
+    write_sheet(ws3, CROSS_CHECK_COLUMNS, cross_check_data)
 
     # ---- 如果有 other 类型记录，额外创建一个 sheet ----
     if classified["other"]:
@@ -398,7 +479,10 @@ def main():
             classified = classify_records(records)
             n_sub = len(classified["subscription_flow"])
             n_eq = len(classified["equity_snapshot"])
-            n_cc = len(classified["cross_check"])
+            n_cc = len(calculate_cross_check(
+                classified["subscription_flow"], 
+                classified["equity_snapshot"]
+            ))
             n_other = len(classified["other"])
 
             print(f"  {company_key}: 认缴流量={n_sub}, 股权结构存量={n_eq}, "
